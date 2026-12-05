@@ -15,11 +15,18 @@ import Anthropic from '@anthropic-ai/sdk';
  * לעדכן גם כאן. הפלט ממילא עובר ריפוי סלחני (`importGeneratedCourse`) בצד הלקוח.
  */
 
-// חלון ריצה מקסימלי. ב-60 שניות חטפנו FUNCTION_INVOCATION_TIMEOUT על לומדות
-// גדולות. בתוכנית בתשלום עם Fluid compute מותר עד 800 שניות — מגדירים את
-// התקרה המלאה כדי שטיימאוט לא יהיה תרחיש כישלון. מחייבים רק על זמן ריצה בפועל,
-// כך שתקרה גבוהה לא מייקרת בקשות שמסתיימות מהר.
-export const config = { maxDuration: 800 };
+// חלון ריצה מקסימלי. התוכנית החינמית (Hobby) של Vercel מתירה עד 300 שניות לכל
+// הפעלה (עם Fluid compute), ואם עוברים אותן הפלטפורמה הורגת את הפונקציה באמצע
+// הזרם והלקוח מקבל חיבור קטוע בלי הסבר. לכן הפונקציה מנהלת תקציב זמן משלה
+// (`TIME_BUDGET_MS`) שמסתיים לפני התקרה: כשהוא נגמר עוצרים את המודל, מנסים להציל
+// את מה שכבר נכתב (ריפוי JSON קטוע), ומחזירים תוצאה או הודעת שגיאה ברורה.
+export const config = { maxDuration: 300 };
+
+/** תקציב הזמן ליצירה — 30 שניות מרווח מתחת לתקרת ה-300 של Hobby. */
+export const TIME_BUDGET_MS = 270_000;
+
+/** ניסיון חוזר נפתח רק אם נשאר לפחות זמן כזה — אחרת הוא ייקטע ממילא. */
+export const MIN_RETRY_MS = 120_000;
 
 const MAX_INPUT_CHARS = 20_000;
 
@@ -114,10 +121,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   // הנוכחי — היצירה עשויה לרוץ בשני ניסיונות, וכל אחד פותח stream משלו.
   let activeStream: ReturnType<typeof client.messages.stream> | null = null;
 
-  // ניסיון יצירה בודד: פותח stream, מסמן אותו כפעיל, וממתין לתשובה המלאה.
+  const startedAt = Date.now();
+  const timeLeft = (): number => TIME_BUDGET_MS - (Date.now() - startedAt);
+
+  // ניסיון יצירה בודד: פותח stream, מסמן אותו כפעיל, וממתין לתשובה המלאה —
+  // אבל לא מעבר לתקציב הזמן. הטקסט נצבר תוך כדי, כך שאם התקציב נגמר והניסיון
+  // נעצר, אפשר עדיין לרפא את ה-JSON הקטוע במקום לאבד את כל העבודה.
   // הפרמטרים זהים בכל ניסיון (לפי הפורמט).
   const modelParams = generationModelParams(format);
-  const attemptGenerate = (): Promise<Anthropic.Message> => {
+  const attemptGenerate = async (): Promise<Attempt> => {
     const stream = client.messages.stream({
       ...modelParams,
       system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
@@ -131,7 +143,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       ],
     });
     activeStream = stream;
-    return stream.finalMessage();
+
+    let partialText = '';
+    stream.on('text', (delta) => {
+      partialText += delta;
+    });
+
+    let timedOut = false;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      stream.abort();
+    }, Math.max(0, timeLeft()));
+
+    try {
+      return { message: await stream.finalMessage(), partialText, timedOut: false };
+    } catch (error) {
+      // עצירה בגלל תקציב הזמן אינה כישלון — מחזירים את מה שנכתב עד כה.
+      if (timedOut) return { message: null, partialText, timedOut: true };
+      throw error;
+    } finally {
+      clearTimeout(deadline);
+    }
   };
 
   // דופק ראשון מיידי + כל 10 שניות: שומר את החיבור חי לאורך *כל* הניסיונות,
@@ -152,19 +184,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     // מנסים שוב *פעם אחת*. תשובה פגומה חד-פעמית של המודל היא התקלה הנפוצה, וניסיון
     // חוזר הופך אותה להצלחה בלי שהמשתמש צריך ללחוץ "נסו שוב". שכבת ה-coerce בצד
     // הלקוח נשארת רשת הביטחון המבנית מעל שני הניסיונות.
-    let message = await attemptGenerate();
-    let course = extractCourseJson(message);
-    if (!course && open) {
+    let attempt = await attemptGenerate();
+    let course = courseFromAttempt(attempt);
+    // ניסיון חוזר רק אם יש לו סיכוי להסתיים בתוך התקציב. ניסיון שנקטע בגלל הזמן
+    // לא חוזר — ניסיון שני היה נקטע באותו מקום.
+    if (!course && open && !attempt.timedOut && timeLeft() >= MIN_RETRY_MS) {
       writeLine({ type: 'progress', stage: 'retrying' });
-      message = await attemptGenerate();
-      course = extractCourseJson(message);
+      attempt = await attemptGenerate();
+      course = courseFromAttempt(attempt);
     }
 
+    const stopReason = attempt.message?.stop_reason;
     if (course) {
       writeLine({ type: 'result', course });
-    } else if (message.stop_reason === 'refusal') {
+    } else if (attempt.timedOut) {
+      writeLine({
+        type: 'error',
+        error: 'יצירת הלומדה ארכה יותר מדי. נסו טקסט קצר יותר או פצלו אותו לחלקים.',
+      });
+    } else if (stopReason === 'refusal') {
       writeLine({ type: 'error', error: 'הבקשה נדחתה על ידי מנגנוני הבטיחות. נסו תוכן אחר.' });
-    } else if (message.stop_reason === 'max_tokens') {
+    } else if (stopReason === 'max_tokens') {
       // ריפוי נכשל *וגם* התשובה נקטעה בגלל תקרת ה-tokens — הודעה ממוקדת שמכוונת
       // לפעולה, במקום ה"נסו שוב" הגנרי.
       writeLine({
@@ -184,6 +224,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     clearInterval(heartbeat);
     if (open) res.end();
   }
+}
+
+/** תוצאת ניסיון יצירה: התשובה המלאה, או הטקסט החלקי אם התקציב נגמר באמצע. */
+type Attempt = {
+  message: Anthropic.Message | null;
+  partialText: string;
+  timedOut: boolean;
+};
+
+/** JSON הלומדה מניסיון — מהתשובה המלאה, או מריפוי הטקסט הקטוע אחרי עצירה בזמן. */
+function courseFromAttempt(attempt: Attempt): unknown {
+  return attempt.message ? extractCourseJson(attempt.message) : parseCourseJson(attempt.partialText);
 }
 
 /**

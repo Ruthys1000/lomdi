@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import handler, { generationModelParams } from '../../api/generate';
+import handler, {
+  config,
+  generationModelParams,
+  MIN_RETRY_MS,
+  TIME_BUDGET_MS,
+} from '../../api/generate';
 
 /**
  * בדיקות ברמת ההנדלר ל-`/api/generate` — האזור השברירי ביותר בקוד, שעד היום
@@ -23,6 +28,14 @@ const sdk = vi.hoisted(() => ({
   lastStreamArgs: null as Record<string, unknown> | null,
 }));
 
+/**
+ * פריט מתוסרט שמדמה זמן: `delayMs` — התשובה מגיעה אחרי השהיה; `hang` — המודל לא
+ * מסיים לעולם, כותב `partial` ונעצר רק ב-abort (כמו בחריגה מתקציב הזמן).
+ */
+type Timed = { delayMs?: number; hang?: boolean; partial?: string; message?: unknown };
+const isTimed = (value: unknown): value is Timed =>
+  typeof value === 'object' && value !== null && ('hang' in value || 'delayMs' in value);
+
 vi.mock('@anthropic-ai/sdk', () => {
   class FakeAnthropic {
     messages = {
@@ -30,14 +43,31 @@ vi.mock('@anthropic-ai/sdk', () => {
         sdk.streamCalls += 1;
         sdk.lastStreamArgs = args;
         const next = sdk.scripted.shift();
-        return {
+        const textHandlers: ((delta: string) => void)[] = [];
+        let rejectOnAbort: ((error: Error) => void) | null = null;
+        const stream = {
+          on: (event: string, handler: (delta: string) => void) => {
+            if (event === 'text') textHandlers.push(handler);
+            return stream;
+          },
           finalMessage: async () => {
+            if (isTimed(next)) {
+              if (next.hang) {
+                textHandlers.forEach((handler) => handler(next.partial ?? ''));
+                return new Promise((_, reject) => {
+                  rejectOnAbort = reject;
+                });
+              }
+              await new Promise((resolve) => setTimeout(resolve, next.delayMs));
+              return next.message;
+            }
             if (next instanceof Error) throw next;
             if (next === undefined) throw new Error('no scripted message');
             return next;
           },
-          abort: () => {},
+          abort: () => rejectOnAbort?.(new Error('aborted')),
         };
+        return stream;
       },
     };
   }
@@ -235,6 +265,64 @@ describe('api/generate handler', () => {
 
     expect(sdk.lastStreamArgs?.thinking).toEqual({ type: 'adaptive' });
     expect(sdk.lastStreamArgs?.output_config).toEqual({ effort: 'low' });
+  });
+});
+
+describe('api/generate time budget (Vercel Hobby)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** מריץ את ההנדלר ומקדם את השעון עד אחרי תקציב הזמן. */
+  const runWithClock = async (req: VercelRequest) => {
+    const res = createResponse();
+    const done = handler(req, res as unknown as VercelResponse);
+    await vi.advanceTimersByTimeAsync(TIME_BUDGET_MS + 1_000);
+    await done;
+    return res;
+  };
+
+  it('נשאר מתחת לתקרת 300 השניות של Hobby', () => {
+    expect(config.maxDuration).toBeLessThanOrEqual(300);
+    expect(TIME_BUDGET_MS).toBeLessThan(config.maxDuration * 1000);
+  });
+
+  it('מציל לומדה חלקית כשהתקציב נגמר באמצע הכתיבה, בלי ניסיון חוזר', async () => {
+    sdk.scripted = [{ hang: true, partial: '{"title":"חלקי","chapters":[{"title":"פרק א' }];
+
+    const res = await runWithClock(postRequest('תוכן'));
+
+    expect(res.lines().find((line) => line.type === 'result')?.course).toEqual({
+      title: 'חלקי',
+      chapters: [{ title: 'פרק א' }],
+    });
+    expect(sdk.streamCalls).toBe(1);
+  });
+
+  it('מחזיר הודעת "ארכה יותר מדי" כשהתקציב נגמר ואין מה להציל', async () => {
+    sdk.scripted = [{ hang: true, partial: '' }];
+
+    const res = await runWithClock(postRequest('תוכן'));
+
+    expect(res.lines().find((line) => line.type === 'error')?.error).toContain('ארכה יותר מדי');
+    expect(sdk.streamCalls).toBe(1);
+  });
+
+  it('מוותר על ניסיון חוזר כשלא נשאר לו מספיק זמן', async () => {
+    sdk.scripted = [
+      { delayMs: TIME_BUDGET_MS - MIN_RETRY_MS + 1_000, message: textMessage('זבל') },
+      textMessage('{"title":"לא אמור להגיע","chapters":[]}'),
+    ];
+
+    const res = await runWithClock(postRequest('תוכן'));
+
+    expect(res.lines().find((line) => line.type === 'error')?.error).toContain(
+      'לא החזיר JSON תקין',
+    );
+    expect(sdk.streamCalls).toBe(1);
   });
 });
 
